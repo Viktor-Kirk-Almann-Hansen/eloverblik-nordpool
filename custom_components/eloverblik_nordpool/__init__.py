@@ -605,7 +605,9 @@ class EloverblikCoordinator(DataUpdateCoordinator):
             available_days[-1],
         )
         await self._fetch_historical_prices(first_day, price_end, area)
-        batch_days = [day for day in available_days if day <= price_end][:10]
+        batch_days = [
+            day for day in available_days if day <= price_end
+        ][:_COST_PRICE_CHUNK_DAYS]
 
         running_sum = float(rebuild.get("running_sum", 0.0))
         suffix = self.config["metering_point_id"][-4:]
