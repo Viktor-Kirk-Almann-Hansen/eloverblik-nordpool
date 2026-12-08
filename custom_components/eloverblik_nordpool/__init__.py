@@ -44,6 +44,10 @@ _STORAGE_VERSION = 1
 _LOGGER = logging.getLogger(__name__)
 
 
+class EloverblikNoDataError(RuntimeError):
+    """The API has no measurements for the requested period."""
+
+
 # ---------------------------------------------------------------------------
 # Integration lifecycle
 # ---------------------------------------------------------------------------
@@ -208,7 +212,12 @@ class EloverblikCoordinator(DataUpdateCoordinator):
             return []
 
         if result[0].get("success") is not True:
-            raise RuntimeError(f"Eloverblik error {result[0].get('errorCode')}: {result[0].get('errorText')}")
+            error_code = result[0].get("errorCode")
+            error_text = result[0].get("errorText")
+            error = f"Eloverblik error {error_code}: {error_text}"
+            if str(error_code) == "30018":
+                raise EloverblikNoDataError(error)
+            raise RuntimeError(error)
 
         market_doc = result[0].get("MyEnergyData_MarketDocument") or {}
         time_series = market_doc.get("TimeSeries") or []
@@ -735,6 +744,10 @@ class EloverblikCoordinator(DataUpdateCoordinator):
             day = last.astimezone(_DK_TZ).date()
             return day+timedelta(days=1) if last == self._hours(day)[-1] else day
         cursor = next_day(cons_last, _MAX_BACKFILL_DAYS)
+        scan_date = self._to_date(self._cache.get("consumption_scan"))
+        if scan_date:
+            cursor = max(cursor, scan_date)
+        cursor = min(cursor, today)
         cost_cursor = max(next_day(cost_last, _NORDPOOL_HISTORY_DAYS), today-timedelta(days=_NORDPOOL_HISTORY_DAYS))
         self._watermarks["consumption"] = cons_last.astimezone(_DK_TZ).date().isoformat() if cons_last else None
         self._watermarks["cost"] = cost_last.astimezone(_DK_TZ).date().isoformat() if cost_last else None
@@ -768,7 +781,21 @@ class EloverblikCoordinator(DataUpdateCoordinator):
                             break
                         end = min(start+timedelta(days=self._chunk_days), today)
                         _LOGGER.info("Fetching consumption %s to %s (exclusive)", start, end)
-                        pts = dict(await self._fetch_consumption_chunk(session, headers, start.isoformat(), end.isoformat()))
+                        try:
+                            pts = dict(await self._fetch_consumption_chunk(session, headers, start.isoformat(), end.isoformat()))
+                        except EloverblikNoDataError:
+                            _LOGGER.info(
+                                "No Eloverblik data for %s to %s; continuing backfill",
+                                start,
+                                end,
+                            )
+                            scan_date = self._to_date(self._cache.get("consumption_scan"))
+                            if scan_date is None or end > scan_date:
+                                self._cache["consumption_scan"] = end.isoformat()
+                            await self._save_watermarks()
+                            start = end
+                            await asyncio.sleep(_REQUEST_PAUSE)
+                            continue
                         day = start
                         blocked = False
                         while day < end:
@@ -792,6 +819,10 @@ class EloverblikCoordinator(DataUpdateCoordinator):
                             day += timedelta(days=1)
                         await self._save_watermarks()
                         _LOGGER.info("Consumption chunk: %s hourly values, watermark %s", len(pts), self._watermarks.get("consumption"))
+                        scan_date = self._to_date(self._cache.get("consumption_scan"))
+                        if scan_date is None or day > scan_date:
+                            self._cache["consumption_scan"] = day.isoformat()
+                            await self._save_watermarks()
                         if blocked:
                             self._cache["consumption_retry"] = now.timestamp()+3600
                             break
