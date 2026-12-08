@@ -3,11 +3,13 @@
     "step": {
       "user": {
         "title": "Eloverblik Nordpool Integration",
-        "description": "Enter your Eloverblik credentials and Nord Pool config entry ID.",
+        "description": "Enter your Eloverblik credentials, Nord Pool config entry ID, and ElprisAPI settings.",
         "data": {
           "refresh_token": "Eloverblik Refresh Token",
           "metering_point_id": "Metering Point ID",
           "nordpool_config_entry_id": "Nord Pool Config Entry ID",
+          "elprisapi_key": "ElprisAPI Key",
+          "grid_operator": "Grid Operator Slug",
           "fortjeneste": "Retailer Margin / Fortjeneste (DKK/kWh)",
           "vat_percent": "VAT (%)"
         },
@@ -15,13 +17,33 @@
           "refresh_token": "Your long-lived token from eloverblik.dk under Datadeling.",
           "metering_point_id": "The 18-digit målepunkts-ID from your electricity bill or the Eloverblik portal.",
           "nordpool_config_entry_id": "Find this in HA: Developer Tools → Actions → nordpool.get_prices_for_date → switch to YAML view. Copy the value next to 'config_entry:'.",
+          "elprisapi_key": "Your free API key from elprisapi.dk. It is stored in this Home Assistant config entry.",
+          "grid_operator": "Your operator slug, for example n1. Find the slug on elprisapi.dk.",
           "fortjeneste": "Optional retailer margin added to spot price before VAT. Leave at 0 if not applicable.",
           "vat_percent": "Danish standard is 25%."
         }
       }
     },
+    "options": {
+      "step": {
+        "init": {
+          "title": "ElprisAPI settings",
+          "description": "Set the API key and grid operator used to calculate historical costs.",
+          "data": {
+            "elprisapi_key": "ElprisAPI Key",
+            "grid_operator": "Grid Operator Slug"
+          },
+          "data_description": {
+            "elprisapi_key": "Your free API key from elprisapi.dk.",
+            "grid_operator": "Your operator slug, for example n1."
+          }
+        }
+      }
+    },
     "error": {
-      "cannot_connect": "Unable to reach the Eloverblik API. Check your internet connection.",
+      "cannot_connect": "Unable to reach Eloverblik or ElprisAPI. Check your internet connection.",
+      "invalid_elprisapi_key": "ElprisAPI rejected this API key. Check the key and try again.",
+      "invalid_grid_operator": "Grid operator slug not found by ElprisAPI. Check the slug and try again.",
       "invalid_auth": "Refresh token rejected. Generate a new token in the Eloverblik portal under Datadeling.",
       "invalid_metering_point": "Metering point ID not found on this account. Check your electricity bill.",
       "nordpool_entry_not_found": "Nord Pool config entry ID not found. Check it in Developer Tools as described above.",

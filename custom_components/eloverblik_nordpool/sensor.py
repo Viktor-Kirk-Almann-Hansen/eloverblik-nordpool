@@ -278,14 +278,15 @@ class CostWatermarkSensor(_EloverblikSensor):
     Date up to which cost statistics (DKK) have been computed and stored.
 
     The underlying external statistic  eloverblik_nordpool:total_cost_…
-    contains the hourly DKK cost = consumption_kWh × adjusted_price.
-    It is the correct entity to select under
+    contains hourly DKK costs calculated from consumption and the complete
+    ElprisAPI price before VAT.
+    It is the statistic to select under
     'Use an entity tracking the total costs' in the Energy Dashboard —
     HA will use the cumulative sum to display accurate historical costs
     even for dates before this integration was installed.
 
-    Nord Pool's API provides ~60 days of historical prices, so costs are
-    backfilled up to that limit automatically on first run.
+    Historical cost prices come from ElprisAPI and are matched to available
+    consumption history.
     """
 
     _attr_device_class = SensorDeviceClass.DATE

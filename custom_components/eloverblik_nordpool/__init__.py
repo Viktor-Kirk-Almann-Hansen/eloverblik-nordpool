@@ -4,6 +4,7 @@ from datetime import date, datetime, timedelta, timezone
 import asyncio
 import logging
 import math
+import re
 import zoneinfo
 
 import aiohttp
@@ -23,9 +24,12 @@ from homeassistant.components.recorder.statistics import (
 
 DOMAIN = "eloverblik_nordpool"
 ELOVERBLIK_BASE = "https://api.eloverblik.dk/customerapi/api"
+ELPRISAPI_BASE = "https://data.elprisapi.dk/api/v1"
 
-# Nord Pool public API allows ~2 months of historical prices
+# Keep the Nord Pool integration cache limited to its recent-price window.
 _NORDPOOL_HISTORY_DAYS = 60
+# ElprisAPI supports inclusive ranges of up to 31 Danish calendar days.
+_COST_PRICE_CHUNK_DAYS = 30
 
 # Eloverblik holds up to ~3 years; cap initial backfill to avoid runaway loops
 _MAX_BACKFILL_DAYS = 3 * 365
@@ -61,8 +65,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await coordinator.async_config_entry_first_refresh()
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, ["sensor"])
+    entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     coordinator.start_worker()
     return True
+
+
+async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -85,8 +94,8 @@ class EloverblikCoordinator(DataUpdateCoordinator):
          Full history from Eloverblik (up to 3 years).
 
       2. eloverblik_nordpool:total_cost_<mp_id>   [DKK, sum]
-         Historical cost = consumption × (spot + fortjeneste + tariff) × VAT
-         Covered as far back as Nord Pool's API allows (~60 days).
+         Historical cost = consumption × (ElprisAPI price excl. VAT + fortjeneste) × VAT
+         Rebuilt to match available consumption history (up to 3 years).
 
     Both series use independent watermarks persisted in HA storage so that
     restarts, token expiry, and re-installs never create gaps or double-counts.
@@ -113,7 +122,7 @@ class EloverblikCoordinator(DataUpdateCoordinator):
         self._access_token = None
         self._token_until = 0
         self._chunk_days = _FETCH_CHUNK_DAYS
-        self.config = entry.data
+        self.config = {**entry.data, **entry.options}
         mp_id = entry.data["metering_point_id"]
         self.stat_id_consumption = f"{DOMAIN}:consumption_{mp_id}"
         self.stat_id_cost        = f"{DOMAIN}:total_cost_{mp_id}"
@@ -126,6 +135,8 @@ class EloverblikCoordinator(DataUpdateCoordinator):
         # Loaded lazily on first update; keys: "consumption", "cost"
         self._watermarks: dict = {}
         self._recent_hourly_consumption: list[float | None] = [None] * 24
+        self._cost_consumption_history: dict[str, dict[str, float]] = {}
+        self._cost_history_loaded = False
 
     # ------------------------------------------------------------------
     # Eloverblik auth
@@ -493,6 +504,163 @@ class EloverblikCoordinator(DataUpdateCoordinator):
                 pass
         return last_sum, last_ts
 
+    async def _load_cost_consumption_history(self, today: date) -> None:
+        """Load existing consumption statistics needed to rebuild historical costs."""
+        if self._cost_history_loaded:
+            return
+        recorder = get_instance(self.hass)
+        if recorder is None:
+            return
+        count = _MAX_BACKFILL_DAYS * 25 + 50
+        stats = await recorder.async_add_executor_job(
+            lambda: get_last_statistics(
+                self.hass, count, self.stat_id_consumption, True, {"state"}
+            )
+        )
+        entries = stats.get(self.stat_id_consumption, [])
+        if not entries:
+            return
+
+        first_day = today - timedelta(days=_MAX_BACKFILL_DAYS)
+        by_day: dict[str, dict[str, float]] = {}
+        for entry in entries:
+            raw_start = entry.get("start")
+            try:
+                if isinstance(raw_start, (int, float)):
+                    start = datetime.fromtimestamp(float(raw_start), _UTC)
+                elif isinstance(raw_start, datetime):
+                    start = (
+                        raw_start.replace(tzinfo=_UTC)
+                        if raw_start.tzinfo is None
+                        else raw_start.astimezone(_UTC)
+                    )
+                elif isinstance(raw_start, str):
+                    parsed = datetime.fromisoformat(raw_start.replace("Z", "+00:00"))
+                    start = (
+                        parsed.replace(tzinfo=_UTC)
+                        if parsed.tzinfo is None
+                        else parsed.astimezone(_UTC)
+                    )
+                else:
+                    continue
+                value = float(entry["state"])
+            except (KeyError, TypeError, ValueError, OSError, OverflowError):
+                continue
+            day = start.astimezone(_DK_TZ).date()
+            if day < first_day or day >= today or not math.isfinite(value):
+                continue
+            by_day.setdefault(day.isoformat(), {})[start.isoformat()] = value
+
+        if not by_day:
+            return
+
+        for day, values in by_day.items():
+            self._cost_consumption_history.setdefault(day, {}).update(values)
+        self._cost_history_loaded = True
+        if not self._cache.get("cost_history_rebuilt") and not self._cache.get(
+            "cost_rebuild"
+        ):
+            self._cache["cost_rebuild"] = {
+                "next_date": min(by_day),
+                "running_sum": 0.0,
+            }
+        await self._save_watermarks()
+
+    async def _rebuild_cost_history(
+        self,
+        today: date,
+        area: str,
+        consumption_scan_complete: bool,
+    ) -> bool:
+        """Recalculate all cost statistics so their history matches consumption."""
+        if self._cache.get("cost_history_rebuilt"):
+            return False
+        await self._load_cost_consumption_history(today)
+        rebuild = self._cache.get("cost_rebuild")
+        if not rebuild:
+            return False
+        if not self._cost_history_loaded:
+            return True
+
+        next_date = self._to_date(rebuild.get("next_date"))
+        if next_date is None:
+            raise RuntimeError("Invalid historical cost rebuild cursor")
+        available_days = sorted(
+            day
+            for key in self._cost_consumption_history
+            if (day := self._to_date(key)) is not None
+            and next_date <= day < today
+        )
+        if not available_days:
+            if consumption_scan_complete:
+                self._cache["cost_history_rebuilt"] = True
+                self._cache.pop("cost_rebuild", None)
+                await self._save_watermarks()
+                _LOGGER.info("Historical cost rebuild complete")
+            return True
+
+        first_day = available_days[0]
+        price_end = min(
+            first_day + timedelta(days=_COST_PRICE_CHUNK_DAYS - 1),
+            available_days[-1],
+        )
+        await self._fetch_historical_prices(first_day, price_end, area)
+        batch_days = [day for day in available_days if day <= price_end][:10]
+
+        running_sum = float(rebuild.get("running_sum", 0.0))
+        suffix = self.config["metering_point_id"][-4:]
+        name = f"Eloverblik total cost (…{suffix})"
+        markup = float(self.config.get("fortjeneste") or 0)
+        vat = 1 + float(self.config.get("vat_percent", 25)) / 100
+        prices = self._cache["all_in_prices"]
+
+        for day in batch_days:
+            day_key = day.isoformat()
+            hours = self._hours(day)
+            values = self._cost_consumption_history[day_key]
+            consumption = {
+                datetime.fromisoformat(key).astimezone(_UTC): float(value)
+                for key, value in values.items()
+            }
+            if any(hour not in consumption for hour in hours):
+                raise RuntimeError(
+                    f"Incomplete consumption statistics for cost rebuild on {day_key}"
+                )
+            slots = prices[day_key]
+            points = []
+            for hour in hours:
+                price_excl_vat = sum(
+                    slots[(hour + timedelta(minutes=minute)).isoformat()]
+                    for minute in (0, 15, 30, 45)
+                ) / 4
+                cost = consumption[hour] * (price_excl_vat + markup) * vat
+                points.append((hour, cost))
+            rows, running_sum, _ = self._build_stat_rows(points, running_sum, None)
+            if rows:
+                async_add_external_statistics(
+                    self.hass,
+                    self._make_metadata(self.stat_id_cost, name, "DKK"),
+                    rows,
+                )
+            _LOGGER.info("Historical costs rebuilt for %s", day_key)
+
+        last_day = batch_days[-1]
+        remaining_days = any(day > last_day for day in available_days)
+        if remaining_days or not consumption_scan_complete:
+            rebuild["next_date"] = (last_day + timedelta(days=1)).isoformat()
+            rebuild["running_sum"] = round(running_sum, 4)
+        else:
+            self._cache["cost_history_rebuilt"] = True
+            self._cache.pop("cost_rebuild", None)
+            self._cost_consumption_history.clear()
+            keep_from = (today - timedelta(days=_NORDPOOL_HISTORY_DAYS)).isoformat()
+            for key in list(prices):
+                if key < keep_from:
+                    del prices[key]
+            _LOGGER.info("Historical cost rebuild complete through %s", last_day)
+        await self._save_watermarks()
+        return True
+
     def _make_metadata(
         self, stat_id: str, name: str, unit: str
     ) -> StatisticMetaData:
@@ -618,6 +786,76 @@ class EloverblikCoordinator(DataUpdateCoordinator):
         await self._save_watermarks()
         return cache[key]
 
+    async def _fetch_historical_prices(self, start: date, end: date, area: str) -> None:
+        """Cache ElprisAPI's hourly pre-VAT total prices for inclusive dates."""
+        api_key = self.config.get("elprisapi_key")
+        operator = self.config.get("grid_operator")
+        if not api_key or not operator:
+            raise RuntimeError(
+                "Configure an ElprisAPI key and grid operator in the integration options"
+            )
+        if not re.fullmatch(r"[a-z0-9-]+", str(operator)):
+            raise RuntimeError("The configured ElprisAPI grid operator slug is invalid")
+
+        cache = self._cache.setdefault("all_in_prices", {})
+        missing_days = [
+            start + timedelta(days=offset)
+            for offset in range((end - start).days + 1)
+            if (start + timedelta(days=offset)).isoformat() not in cache
+        ]
+        if not missing_days:
+            return
+
+        range_start = min(missing_days)
+        range_end = max(missing_days)
+        params = {"start": range_start.isoformat(), "end": range_end.isoformat(), "unit": "dkk"}
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=90)
+        ) as session:
+            async with session.get(
+                f"{ELPRISAPI_BASE}/prices/{area.lower()}/{operator}",
+                headers={"X-Api-Key": api_key},
+                params=params,
+            ) as response:
+                if response.status in (401, 403):
+                    raise RuntimeError("ElprisAPI rejected the configured API key")
+                if response.status == 404:
+                    raise RuntimeError(
+                        f"ElprisAPI does not recognize grid operator '{operator}'"
+                    )
+                response.raise_for_status()
+                data = await response.json()
+
+        hourly_prices: dict[datetime, float] = {}
+        for record in data.get("prices", []):
+            try:
+                raw_hour = datetime.fromisoformat(str(record["hour"]).replace("Z", "+00:00"))
+                if raw_hour.tzinfo is None:
+                    raw_hour = raw_hour.replace(tzinfo=_DK_TZ)
+                hour = raw_hour.astimezone(_UTC).replace(
+                    minute=0, second=0, microsecond=0
+                )
+                price = float(record["total_excl_vat"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if math.isfinite(price):
+                hourly_prices[hour] = price
+
+        for day in missing_days:
+            day_prices = {}
+            for hour in self._hours(day):
+                if hour not in hourly_prices:
+                    raise RuntimeError(
+                        f"ElprisAPI price missing for {area}/{operator} at {hour.isoformat()}"
+                    )
+                price = hourly_prices[hour]
+                for minute in (0, 15, 30, 45):
+                    slot = (hour + timedelta(minutes=minute)).isoformat()
+                    day_prices[slot] = price
+            cache[day.isoformat()] = day_prices
+
+        await self._save_watermarks()
+
     async def _run_worker(self):
         delay = 60
         while True:
@@ -628,7 +866,12 @@ class EloverblikCoordinator(DataUpdateCoordinator):
                 await self.async_request_refresh()
                 after = tuple(self._watermarks.get(k) for k in ("consumption", "cost"))
                 target = (datetime.now(_DK_TZ).date()-timedelta(days=1)).isoformat()
-                pause = _IMPORT_PAUSE if before != after and after != (target, target) else _IDLE_PAUSE
+                rebuilding_costs = bool(self._cache.get("cost_rebuild"))
+                pause = (
+                    _IMPORT_PAUSE
+                    if rebuilding_costs or (before != after and after != (target, target))
+                    else _IDLE_PAUSE
+                )
                 _LOGGER.info("Import status: consumption=%s cost=%s; next check in %s seconds", *after, pause)
                 await asyncio.sleep(pause)
             except asyncio.CancelledError:
@@ -703,10 +946,15 @@ class EloverblikCoordinator(DataUpdateCoordinator):
             headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
             pts = dict(await self._fetch_consumption_chunk(session, headers, start.isoformat(), today.isoformat()))
         values, costs = {}, {}
-        charges = self._cache.get("charges")
         pending = self._cache.setdefault("consumption", {})
         markup = float(self.config.get("fortjeneste") or 0)
         vat = 1 + float(self.config.get("vat_percent", 25))/100
+        prices_ready = True
+        try:
+            await self._fetch_historical_prices(start, today - timedelta(days=1), area)
+        except Exception as err:
+            prices_ready = False
+            _LOGGER.warning("Recent cost reconciliation waiting for ElprisAPI: %s", err)
         for i in range(7):
             day = start + timedelta(days=i)
             hours = self._hours(day)
@@ -717,15 +965,14 @@ class EloverblikCoordinator(DataUpdateCoordinator):
             values.update(daily)
             pending[day.isoformat()] = {h.isoformat(): v for h,v in daily.items()}
             self._update_recent_hourly(list(daily.items()))
-            if charges:
-                try:
-                    slots = await self._prices(day, area)
-                    grid = self._parse_charges_for_date(charges, day)
-                    for h,v in daily.items():
-                        spot = sum(slots[(h+timedelta(minutes=m)).isoformat()] for m in (0,15,30,45))/4
-                        costs[h] = v*(spot+markup+grid[h.astimezone(_DK_TZ).hour])*vat
-                except Exception as err:
-                    _LOGGER.warning("Recent cost reconciliation waiting for %s: %s", day, err)
+            if prices_ready:
+                slots = self._cache["all_in_prices"][day.isoformat()]
+                for h, v in daily.items():
+                    price_excl_vat = sum(
+                        slots[(h + timedelta(minutes=m)).isoformat()]
+                        for m in (0, 15, 30, 45)
+                    ) / 4
+                    costs[h] = v * (price_excl_vat + markup) * vat
         suffix = self.config["metering_point_id"][-4:]
         await self._reconcile(self.stat_id_consumption, f"Eloverblik consumption (…{suffix})", "kWh", values)
         await self._reconcile(self.stat_id_cost, f"Eloverblik total cost (…{suffix})", "DKK", costs)
@@ -738,6 +985,20 @@ class EloverblikCoordinator(DataUpdateCoordinator):
         today = now.date()
         yesterday = today - timedelta(days=1)
         area = self._nordpool_area()
+        cost_price_config = {
+            "source": "elprisapi",
+            "grid_operator": self.config.get("grid_operator"),
+            "fortjeneste": float(self.config.get("fortjeneste") or 0),
+            "vat_percent": float(self.config.get("vat_percent", 25)),
+        }
+        if self._cache.get("cost_price_config") != cost_price_config:
+            self._cache["cost_history_rebuilt"] = False
+            self._cache.pop("cost_rebuild", None)
+            self._cache["all_in_prices"] = {}
+            self._cost_history_loaded = False
+            self._cost_consumption_history.clear()
+            self._cache["cost_price_config"] = cost_price_config
+            await self._save_watermarks()
         for day in (today, today+timedelta(days=1)):
             if day > today and now.hour < 13:
                 continue
@@ -746,9 +1007,19 @@ class EloverblikCoordinator(DataUpdateCoordinator):
             except Exception as err:
                 _LOGGER.debug("Price update for %s: %s", day, err)
         prices = self._cache.setdefault("prices", {})
+        keep_prices_from = today-timedelta(days=_NORDPOOL_HISTORY_DAYS)
+        cost_rebuild = self._cache.get("cost_rebuild")
+        if cost_rebuild:
+            rebuild_date = self._to_date(cost_rebuild.get("next_date"))
+            if rebuild_date:
+                keep_prices_from = min(keep_prices_from, rebuild_date)
         for key in list(prices):
-            if key < (today-timedelta(days=_NORDPOOL_HISTORY_DAYS)).isoformat():
+            if key < keep_prices_from.isoformat():
                 del prices[key]
+        all_in_prices = self._cache.setdefault("all_in_prices", {})
+        for key in list(all_in_prices):
+            if key < keep_prices_from.isoformat():
+                del all_in_prices[key]
         cons_sum, cons_last = await self._get_last_stat(self.stat_id_consumption)
         cost_sum, cost_last = await self._get_last_stat(self.stat_id_cost)
         def next_day(last, horizon):
@@ -765,8 +1036,13 @@ class EloverblikCoordinator(DataUpdateCoordinator):
         self._watermarks["consumption"] = cons_last.astimezone(_DK_TZ).date().isoformat() if cons_last else None
         self._watermarks["cost"] = cost_last.astimezone(_DK_TZ).date().isoformat() if cost_last else None
         pending = self._cache.setdefault("consumption", {})
+        rebuild_date = self._to_date(
+            (self._cache.get("cost_rebuild") or {}).get("next_date")
+        )
         for key in list(pending):
-            if key < (today-timedelta(days=_NORDPOOL_HISTORY_DAYS)).isoformat():
+            if key < (today-timedelta(days=_NORDPOOL_HISTORY_DAYS)).isoformat() and (
+                rebuild_date is None or key < rebuild_date.isoformat()
+            ):
                 del pending[key]
         due = self._cache.get("charges_date") != today.isoformat()
         missing_cost = cursor >= today and cost_cursor < today and any((cost_cursor+timedelta(days=i)).isoformat() not in pending for i in range((today-cost_cursor).days))
@@ -777,14 +1053,28 @@ class EloverblikCoordinator(DataUpdateCoordinator):
                 token = await self._get_access_token(session)
                 headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
                 if due:
-                    async with session.post(f"{ELOVERBLIK_BASE}/meteringpoints/meteringpoint/getcharges", headers=headers, json={"meteringPoints":{"meteringPoint":[self.config["metering_point_id"]]}}) as resp:
-                        resp.raise_for_status()
-                        charges = await resp.json()
-                    if not isinstance(charges, dict) or not charges.get("result"):
-                        raise RuntimeError("Empty tariff response")
-                    self._cache["charges"] = charges
-                    self._cache["charges_date"] = today.isoformat()
-                    await self._save_watermarks()
+                    try:
+                        async with session.post(
+                            f"{ELOVERBLIK_BASE}/meteringpoints/meteringpoint/getcharges",
+                            headers=headers,
+                            json={
+                                "meteringPoints": {
+                                    "meteringPoint": [self.config["metering_point_id"]]
+                                }
+                            },
+                        ) as resp:
+                            resp.raise_for_status()
+                            charges = await resp.json()
+                        if not isinstance(charges, dict) or not charges.get("result"):
+                            raise RuntimeError("Empty tariff response")
+                        self._cache["charges"] = charges
+                        self._cache["charges_date"] = today.isoformat()
+                        await self._save_watermarks()
+                    except (aiohttp.ClientError, TimeoutError, RuntimeError) as err:
+                        _LOGGER.warning(
+                            "Tariff sensor refresh failed; cost imports use ElprisAPI: %s",
+                            err,
+                        )
                 if fetch_due:
                     # Start at the oldest missing date; never probe and refetch.
                     start = min(cursor, cost_cursor) if missing_cost else cursor
@@ -822,8 +1112,13 @@ class EloverblikCoordinator(DataUpdateCoordinator):
                                 blocked = True
                                 break
                             rows = [(h, pts[h]) for h in hours]
-                            if day >= today-timedelta(days=_NORDPOOL_HISTORY_DAYS):
-                                pending[day.isoformat()] = {h.isoformat(): v for h,v in rows}
+                            if day >= today-timedelta(days=_MAX_BACKFILL_DAYS):
+                                day_values = {h.isoformat(): v for h,v in rows}
+                                self._cost_consumption_history.setdefault(
+                                    day.isoformat(), {}
+                                ).update(day_values)
+                                if day >= today-timedelta(days=_NORDPOOL_HISTORY_DAYS):
+                                    pending[day.isoformat()] = day_values
                             if day >= cursor:
                                 cons_sum, cons_last = await self._insert(self.stat_id_consumption, f"Eloverblik consumption (…{self.config['metering_point_id'][-4:]})", "kWh", rows, cons_sum, cons_last)
                                 self._watermarks["consumption"] = day.isoformat()
@@ -843,7 +1138,14 @@ class EloverblikCoordinator(DataUpdateCoordinator):
                         await asyncio.sleep(_REQUEST_PAUSE)
                     await self._save_watermarks()
         charges = self._cache.get("charges")
-        if charges:
+        scan_date = self._to_date(self._cache.get("consumption_scan"))
+        consumption_scan_complete = (
+            scan_date >= today if scan_date else cursor >= today
+        )
+        rebuilding_costs = await self._rebuild_cost_history(
+            today, area, consumption_scan_complete
+        )
+        if not rebuilding_costs:
             markup = float(self.config.get("fortjeneste") or 0)
             vat = 1+float(self.config.get("vat_percent",25))/100
             for _ in range(10):
@@ -854,22 +1156,31 @@ class EloverblikCoordinator(DataUpdateCoordinator):
                 if not values:
                     break
                 try:
-                    slots = await self._prices(cost_cursor, area)
+                    await self._fetch_historical_prices(cost_cursor, cost_cursor, area)
+                    slots = self._cache["all_in_prices"][key]
                 except Exception as err:
-                    _LOGGER.warning("Cost import waiting for prices on %s: %s", key, err)
+                    _LOGGER.warning("Cost import waiting for ElprisAPI prices on %s: %s", key, err)
                     break
-                grid = self._parse_charges_for_date(charges, cost_cursor)
                 rows = []
                 for h in self._hours(cost_cursor):
-                    spot = sum(slots[(h+timedelta(minutes=m)).isoformat()] for m in (0,15,30,45))/4
-                    rows.append((h, values[h.isoformat()]*(spot+markup+grid[h.astimezone(_DK_TZ).hour])*vat))
+                    price_excl_vat = sum(
+                        slots[(h + timedelta(minutes=m)).isoformat()]
+                        for m in (0, 15, 30, 45)
+                    ) / 4
+                    rows.append(
+                        (h, values[h.isoformat()] * (price_excl_vat + markup) * vat)
+                    )
                 cost_sum, cost_last = await self._insert(self.stat_id_cost, f"Eloverblik total cost (…{self.config['metering_point_id'][-4:]})", "DKK", rows, cost_sum, cost_last)
                 self._watermarks["cost"] = key
                 await self._save_watermarks()
                 _LOGGER.info("Cost imported for %s", key)
                 cost_cursor += timedelta(days=1)
         await self._save_watermarks()
-        if cons_last and cons_last.astimezone(_DK_TZ).date() >= today-timedelta(days=7):
+        if (
+            cons_last
+            and cons_last.astimezone(_DK_TZ).date() >= today-timedelta(days=7)
+            and not rebuilding_costs
+        ):
             await self._revalidate_recent(today, area)
 
     async def _async_update_data(self):

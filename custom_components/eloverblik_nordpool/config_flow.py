@@ -5,11 +5,13 @@ import logging
 import aiohttp
 import voluptuous as vol
 from homeassistant import config_entries
+from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers.selector import NumberSelector, TextSelector
 
 DOMAIN = "eloverblik_nordpool"
 ELOVERBLIK_BASE = "https://api.eloverblik.dk/customerapi/api"
+ELPRISAPI_BASE = "https://data.elprisapi.dk/api/v1"
 DEFAULT_VAT = 25.0
 
 _LOGGER = logging.getLogger(__name__)
@@ -48,6 +50,16 @@ def _build_schema(defaults: dict | None = None) -> vol.Schema:
                 default=d.get("nordpool_config_entry_id", ""),
             ): TextSelector(),
 
+            vol.Required(
+                "elprisapi_key",
+                default=d.get("elprisapi_key", ""),
+            ): TextSelector({"type": "password"}),
+
+            vol.Required(
+                "grid_operator",
+                default=d.get("grid_operator", ""),
+            ): TextSelector(),
+
             vol.Optional(
                 "fortjeneste",
                 default=d.get("fortjeneste", 0.0),
@@ -66,6 +78,13 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     VERSION = 1
 
+    @staticmethod
+    @callback
+    def async_get_options_flow(
+        config_entry: config_entries.ConfigEntry,
+    ) -> config_entries.OptionsFlow:
+        return OptionsFlowHandler()
+
     async def async_step_user(self, user_input: dict | None = None) -> FlowResult:
         errors: dict[str, str] = {}
 
@@ -73,22 +92,38 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             # Prevent the same metering point from being added twice
             await self.async_set_unique_id(user_input["metering_point_id"])
             self._abort_if_unique_id_configured()
+            user_input["grid_operator"] = user_input["grid_operator"].strip().lower()
 
             try:
                 async with aiohttp.ClientSession() as session:
-                    # 1. Exchange refresh token for short-lived access token
-                    headers = {
-                        "Authorization": f"Bearer {user_input['refresh_token']}"
-                    }
                     async with session.get(
-                        f"{ELOVERBLIK_BASE}/token", headers=headers
+                        f"{ELPRISAPI_BASE}/operators",
+                        headers={"X-Api-Key": user_input["elprisapi_key"]},
                     ) as resp:
-                        if resp.status == 401:
-                            errors["refresh_token"] = "invalid_auth"
+                        if resp.status in (401, 403):
+                            errors["elprisapi_key"] = "invalid_elprisapi_key"
                         else:
                             resp.raise_for_status()
-                            token_data = await resp.json()
-                            access_token = token_data["result"]
+                            operators = (await resp.json()).get("operators", [])
+                            if user_input["grid_operator"] not in {
+                                operator.get("slug") for operator in operators
+                            }:
+                                errors["grid_operator"] = "invalid_grid_operator"
+
+                    # 1. Exchange refresh token for short-lived access token
+                    if not errors:
+                        headers = {
+                            "Authorization": f"Bearer {user_input['refresh_token']}"
+                        }
+                        async with session.get(
+                            f"{ELOVERBLIK_BASE}/token", headers=headers
+                        ) as resp:
+                            if resp.status == 401:
+                                errors["refresh_token"] = "invalid_auth"
+                            else:
+                                resp.raise_for_status()
+                                token_data = await resp.json()
+                                access_token = token_data["result"]
 
                     if not errors:
                         # 2. Confirm metering point belongs to this customer
@@ -117,7 +152,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         errors["nordpool_config_entry_id"] = "nordpool_no_areas"
 
             except aiohttp.ClientResponseError as err:
-                _LOGGER.exception("Eloverblik API error during config flow: %s", err)
+                _LOGGER.exception("API error during config flow: %s", err)
                 errors["base"] = "cannot_connect"
             except aiohttp.ClientError as err:
                 _LOGGER.exception("Network error during config flow: %s", err)
@@ -136,5 +171,61 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="user",
             data_schema=_build_schema(user_input),
+            errors=errors,
+        )
+
+
+class OptionsFlowHandler(config_entries.OptionsFlow):
+    """Configure ElprisAPI credentials for existing entries."""
+
+    async def async_step_init(self, user_input: dict | None = None) -> FlowResult:
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            user_input["grid_operator"] = user_input["grid_operator"].strip().lower()
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(
+                        f"{ELPRISAPI_BASE}/operators",
+                        headers={"X-Api-Key": user_input["elprisapi_key"]},
+                    ) as resp:
+                        if resp.status in (401, 403):
+                            errors["elprisapi_key"] = "invalid_elprisapi_key"
+                        else:
+                            resp.raise_for_status()
+                            operators = (await resp.json()).get("operators", [])
+                            if user_input["grid_operator"] not in {
+                                operator.get("slug") for operator in operators
+                            }:
+                                errors["grid_operator"] = "invalid_grid_operator"
+                if not errors:
+                    return self.async_create_entry(title="", data=user_input)
+            except aiohttp.ClientResponseError as err:
+                _LOGGER.exception("ElprisAPI error during options flow: %s", err)
+                errors["base"] = "cannot_connect"
+            except aiohttp.ClientError as err:
+                _LOGGER.exception("Network error during options flow: %s", err)
+                errors["base"] = "cannot_connect"
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.exception("Unexpected options flow error: %s", err)
+                errors["base"] = "unknown"
+
+        defaults = {
+            **self.config_entry.data,
+            **self.config_entry.options,
+        }
+        return self.async_show_form(
+            step_id="init",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        "elprisapi_key",
+                        default=defaults.get("elprisapi_key", ""),
+                    ): TextSelector({"type": "password"}),
+                    vol.Required(
+                        "grid_operator",
+                        default=defaults.get("grid_operator", ""),
+                    ): TextSelector(),
+                }
+            ),
             errors=errors,
         )
