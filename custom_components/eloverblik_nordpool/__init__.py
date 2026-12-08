@@ -48,6 +48,10 @@ class EloverblikNoDataError(RuntimeError):
     """The API has no measurements for the requested period."""
 
 
+class EloverblikServerError(RuntimeError):
+    """The API failed while processing a request."""
+
+
 # ---------------------------------------------------------------------------
 # Integration lifecycle
 # ---------------------------------------------------------------------------
@@ -217,6 +221,8 @@ class EloverblikCoordinator(DataUpdateCoordinator):
             error = f"Eloverblik error {error_code}: {error_text}"
             if str(error_code) == "30018":
                 raise EloverblikNoDataError(error)
+            if str(error_code) == "10003":
+                raise EloverblikServerError(error)
             raise RuntimeError(error)
 
         market_doc = result[0].get("MyEnergyData_MarketDocument") or {}
@@ -637,7 +643,14 @@ class EloverblikCoordinator(DataUpdateCoordinator):
                         pass
                 if isinstance(err, aiohttp.ClientResponseError) and err.status == 401:
                     self._access_token = None
-                if isinstance(err, (asyncio.TimeoutError, aiohttp.ClientResponseError)):
+                if isinstance(
+                    err,
+                    (
+                        asyncio.TimeoutError,
+                        aiohttp.ClientResponseError,
+                        EloverblikServerError,
+                    ),
+                ):
                     self._chunk_days = max(30, self._chunk_days // 2)
                 _LOGGER.info("Retrying in %s seconds; chunk size %s days", delay, self._chunk_days)
                 await asyncio.sleep(delay)
